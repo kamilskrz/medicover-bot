@@ -126,6 +126,10 @@ def make_worker():
         assert not w.is_alive()
 
 
+def active(w):
+    return [e["search"] for e in w.snapshot()["searches"]]
+
+
 def query(url):
     return parse_qsl(urlparse(url).query)
 
@@ -196,14 +200,16 @@ def test_sprawdzanie_zapisuje_terminy_w_zakresie_i_wola_on_check(make_worker):
     browser = FakeBrowser()
     browser.default_response = (200, {"items": [slot(28), slot(21), slot(20)]})
     w = make_worker(browser, on_check=lambda search, slots: checks.append(slots))
-    w.start_search(SEARCH)
+    w.start_searches((SEARCH,))
     wait_for(lambda: len(checks) >= 2)  # INTERVAL 0 s: kolejne sprawdzenia lecą od razu
     snap = w.snapshot()
     assert snap["status"] == "checking"
-    assert snap["search"] == SEARCH
-    assert snap["slots"] == [slot(20), slot(21)]  # bez 28., od najwcześniejszego
+    [entry] = snap["searches"]
+    assert entry["search"] == SEARCH
+    assert entry["slots"] == [slot(20), slot(21)]  # bez 28., od najwcześniejszego
+    assert entry["error"] is None
     assert checks[0] == [slot(20), slot(21)]
-    assert isinstance(snap["last_check"], datetime)
+    assert isinstance(entry["last_check"], datetime)
     assert "/slots?" in browser.urls[0][0]
 
 
@@ -213,11 +219,11 @@ def test_stop_i_shutdown_dzialaja_od_razu_mimo_dlugiej_przerwy(make_worker, monk
     checks = []
     browser = FakeBrowser()
     w = make_worker(browser, on_check=lambda search, slots: checks.append(slots))
-    w.start_search(SEARCH)
+    w.start_searches((SEARCH,))
     wait_for(lambda: len(checks) == 1)
-    w.stop_search()
+    w.stop_searches()
     wait_for(lambda: w.snapshot()["status"] == "ready")
-    assert w.snapshot()["search"] is None
+    assert w.snapshot()["searches"] == []
     t0 = time.monotonic()
     w.shutdown(timeout=3)
     assert not w.is_alive() and time.monotonic() - t0 < 1
@@ -230,7 +236,7 @@ def test_po_401_ponawia_z_nowym_tokenem(make_worker):
     browser = FakeBrowser(tokens=[{"authorization": "t1"}, {"authorization": "t2"}],
                           responses=[(401, None), (200, {"items": [slot(20)]})])
     w = make_worker(browser, on_check=lambda search, slots: checks.append(slots))
-    w.start_search(SEARCH)
+    w.start_searches((SEARCH,))
     wait_for(lambda: checks)
     assert [h["authorization"] for _, h in browser.urls[:2]] == ["t1", "t2"]
     assert browser.logins == 0
@@ -242,14 +248,14 @@ def test_wygasla_sesja_w_trakcie_wstrzymuje_sprawdzanie(make_worker):
     browser = FakeBrowser(tokens=[{"authorization": "t1"}], login_ok=False)
     browser.default_response = (401, None)
     w = make_worker(browser, on_login_required=lambda: alarms.append(1))
-    w.start_search(SEARCH)
+    w.start_searches((SEARCH,))
     wait_for(lambda: w.snapshot()["status"] == "login_required")
     gets = len(browser.urls)
     time.sleep(0.2)
     assert len(browser.urls) == gets  # sprawdzanie wstrzymane
     assert browser.logins == 2
     assert alarms == [1]
-    assert w.snapshot()["search"] == SEARCH  # wyszukiwanie zostaje do wznowienia (zgłoszenie 06)
+    assert active(w) == [SEARCH]  # wyszukiwanie zostaje do wznowienia (zgłoszenie 06)
 
 
 def test_odswieza_token_po_token_refresh(make_worker, monkeypatch):
@@ -257,7 +263,7 @@ def test_odswieza_token_po_token_refresh(make_worker, monkeypatch):
     checks = []
     browser = FakeBrowser(tokens=[{"authorization": f"t{i}"} for i in range(10)])
     w = make_worker(browser, on_check=lambda search, slots: checks.append(slots))
-    w.start_search(SEARCH)
+    w.start_searches((SEARCH,))
     wait_for(lambda: len(checks) >= 2)
     assert browser.urls[0][1] != browser.urls[1][1]
 
@@ -266,8 +272,8 @@ def test_przegladarka_tylko_w_watku_roboczym(make_worker):
     browser = FakeBrowser()
     w = make_worker(browser, on_check=lambda search, slots: None)
     w.load_options("206").result(timeout=3)
-    w.start_search(SEARCH)
-    wait_for(lambda: w.snapshot()["last_check"])
+    w.start_searches((SEARCH,))
+    wait_for(lambda: any(e["last_check"] for e in w.snapshot()["searches"]))
     w.shutdown(timeout=3)
     assert browser.calls and all(t is w for _, t in browser.calls)
 
@@ -288,13 +294,64 @@ def test_on_check_dostaje_wyszukiwanie_a_on_search_start_kazdy_start(make_worker
     browser.default_response = (200, {"items": [slot(20)]})
     w = make_worker(browser, on_check=lambda search, slots: events.append(("check", search, slots)),
                     on_search_start=lambda search: events.append(("start", search)))
-    w.start_search(SEARCH)
+    w.start_searches((SEARCH,))
     wait_for(lambda: any(e[0] == "check" for e in events))
-    w.stop_search()
-    w.start_search(SEARCH)  # Stop i ponowny Start z tymi samymi filtrami to też nowy start
+    w.stop_searches()
+    w.start_searches((SEARCH,))  # Stop i ponowny Start z tymi samymi filtrami to też nowy start
     wait_for(lambda: [e[0] for e in list(events)].count("start") == 2)
-    assert events[0] == ("start", SEARCH)
+    assert events[0] == ("start", (SEARCH,))
     assert events[1] == ("check", SEARCH, [slot(20)])
+
+
+# --- kilka wyszukiwań naraz ---
+
+OTHER = Search(region=SZCZECIN, specialty=Option("9", "Kardiolog"))
+
+
+def specialties(browser):
+    return [dict(query(url))["SpecialtyIds"] for url, _ in browser.urls]
+
+
+def test_jedno_zapytanie_na_kazde_wyszukiwanie(make_worker, monkeypatch):
+    monkeypatch.setattr(bot, "INTERVAL_MIN", 1000)
+    monkeypatch.setattr(bot, "INTERVAL_MAX", 1000)
+    browser = FakeBrowser(responses=[(200, {"items": [slot(20)]}), (200, {"items": [slot(21)]})])
+    checks = []
+    w = make_worker(browser, on_check=lambda search, slots: checks.append((search, slots)))
+    w.start_searches((SEARCH, OTHER))
+    wait_for(lambda: len(checks) == 2)
+
+    assert specialties(browser) == ["16", "9"]
+    assert checks == [(SEARCH, [slot(20)]), (OTHER, [slot(21)])]
+    assert [e["slots"] for e in w.snapshot()["searches"]] == [[slot(20)], [slot(21)]]
+
+
+def test_blad_jednego_wyszukiwania_nie_przerywa_pozostalych(make_worker):
+    browser = FakeBrowser(responses=[
+        (200, {"items": [slot(20)]}), (200, {"items": []}),
+        (500, {}), (200, {"items": [slot(21)]}),
+    ])
+    snaps = []
+    w = make_worker(browser, on_check=lambda search, slots: search == OTHER and snaps.append(w.snapshot()))
+    w.start_searches((SEARCH, OTHER))
+    wait_for(lambda: len(snaps) >= 2)
+
+    first, second = snaps[1]["searches"]
+    assert "500" in first["error"]
+    assert first["slots"] == [slot(20)]  # poprzedni wynik zostaje
+    assert second["error"] is None
+    assert second["slots"] == [slot(21)]
+
+
+def test_wymagane_logowanie_przerywa_cala_runde(make_worker):
+    browser = FakeBrowser(tokens=[{"authorization": "t"}] * 5, login_ok=False)
+    browser.default_response = (401, {})
+    w = make_worker(browser, on_check=lambda search, slots: None)
+    w.start_searches((SEARCH, OTHER))
+    wait_for(lambda: w.snapshot()["status"] == "login_required")
+
+    assert set(specialties(browser)) == {"16"}
+    assert active(w) == [SEARCH, OTHER]
 
 
 # --- weryfikacja dwuetapowa i ręczne logowanie (zgłoszenie 06) ---
@@ -325,7 +382,7 @@ def expire_session(make_worker, **kwargs):
     browser = FakeBrowser(tokens=[{"authorization": "t1"}], login_ok=False)
     browser.default_response = (401, None)
     w = make_worker(browser, **kwargs)
-    w.start_search(SEARCH)
+    w.start_searches((SEARCH,))
     wait_for(lambda: w.snapshot()["status"] == "login_required")
     return w, browser
 
@@ -353,7 +410,7 @@ def test_reczne_logowanie_wznawia_wstrzymane_wyszukiwanie(make_worker):
 
     snap = w.snapshot()
     assert snap["status"] == "checking"
-    assert snap["search"] == SEARCH
+    assert [e["search"] for e in snap["searches"]] == [SEARCH]
     assert browser.reopens == [False, True]  # z powrotem headless
     assert browser.urls[-1][1] == {"authorization": "t2"}
     assert [e[0] for e in events].count("start") == 1  # wznowienie to nie nowy start
@@ -381,7 +438,7 @@ def test_reczne_logowanie_po_limicie_czasu_wraca_do_wymaganego_logowania(make_wo
     wait_for(lambda: w.snapshot()["status"] == "manual_login")
     wait_for(lambda: w.snapshot()["status"] == "login_required")
     assert browser.reopens == [False, True]
-    assert w.snapshot()["search"] == SEARCH
+    assert active(w) == [SEARCH]
     assert alarms == [1]  # bez drugiego alarmu
     assert any("Nie zalogowano" in line for line in w.snapshot()["log"])
 

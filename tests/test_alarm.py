@@ -34,7 +34,7 @@ def alerts(monkeypatch):
 @pytest.fixture
 def alarm():
     a = Alarm()
-    a.reset(SEARCH)
+    a.reset((SEARCH,))
     return a
 
 
@@ -59,7 +59,7 @@ def test_pierwsze_terminy_wlaczaja_alarm(alarm, alerts):
 def test_temat_z_aktywnego_wyszukiwania(alerts):
     kardiolog = Search(region=Option("1", "Warszawa"), specialty=Option("9", "Kardiolog"))
     a = Alarm()
-    a.reset(kardiolog)
+    a.reset((kardiolog,))
     a.on_check(kardiolog, [slot(20)])
     assert alerts[0][0] == "Nowe terminy: Kardiolog, Warszawa (1)"
     assert "eurolog" not in alerts[0][0]
@@ -94,16 +94,20 @@ def test_znikniecie_i_powrot_terminu_wlacza_alarm(alarm, alerts):
 
 def test_reset_po_nowym_wyszukiwaniu(alarm, alerts):
     alarm.on_check(SEARCH, [slot(20)])
-    alarm.reset(SEARCH)  # Stop i ponowny Start z tymi samymi filtrami
+    alarm.reset((SEARCH,))  # Stop i ponowny Start z tymi samymi filtrami
     alarm.on_check(SEARCH, [slot(20)])
     assert len(alerts) == 2
 
 
-def test_inne_wyszukiwanie_bez_sygnalu_startu_tez_zeruje_pamiec(alarm, alerts):
-    alarm.on_check(SEARCH, [slot(20)])
+def test_kazde_wyszukiwanie_ma_osobna_pamiec(alarm, alerts):
     other = Search(region=SZCZECIN, specialty=Option("9", "Kardiolog"))
-    alarm.on_check(other, [slot(20)])
-    assert len(alerts) == 2
+    for _ in range(3):
+        alarm.on_check(SEARCH, [slot(20)])
+        alarm.on_check(other, [slot(20)])
+    assert [subject for subject, _ in alerts] == [
+        "Nowe terminy: Neurolog dorośli, Szczecin (1)",
+        "Nowe terminy: Kardiolog, Szczecin (1)",
+    ]
 
 
 def test_make_worker_podpina_alarm():

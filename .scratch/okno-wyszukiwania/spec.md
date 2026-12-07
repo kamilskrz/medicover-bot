@@ -36,7 +36,7 @@ Zamiast edytować `API_URL` w `.env`, użytkownik po uruchomieniu bota wybiera *
 
 ### Sprawdzanie
 - **Start** uruchamia sprawdzenia co losowe `INTERVAL_MIN`–`INTERVAL_MAX` s (z `.env`). **Stop** zatrzymuje je i odblokowuje edycję filtrów.
-- W danym momencie aktywne jest najwyżej jedno wyszukiwanie.
+- W danym momencie aktywne jest najwyżej jedno wyszukiwanie. (Zmienione: zob. [kilka wyszukiwań naraz](../kilka-wyszukiwan/spec.md).)
 - Sprawdzenie odpytuje `search-appointments/slots` z `RegionIds`, `SpecialtyIds`, `ClinicIds`, `DoctorIds`, `StartTime` = data „od” lub dziś, a także `SlotSearchType=Standard`. Terminy po dacie „do” bot odrzuca po swojej stronie.
 - Okno pokazuje status (łączenie / gotowy / sprawdzanie / wymagane logowanie), log na żywo i listę terminów z ostatniego sprawdzenia: data, godzina, lekarz, placówka, od najwcześniejszego. Strona pyta serwer o stan co około 2 s.
 
@@ -55,7 +55,7 @@ Zamiast edytować `API_URL` w `.env`, użytkownik po uruchomieniu bota wybiera *
 - Z `.env` i kodu znikają: `API_URL`, `SEARCH_URL`, `SEARCH_BUTTON`, `NO_SLOTS_TEXT`, `SLOT_SELECTOR`, `HEADLESS` oraz tryb `run`. Tryb `setup` zostaje (logowanie ręczne i zaufane urządzenie), ale bez instrukcji o kopiowaniu adresu do `SEARCH_URL`.
 
 ## Poza zakresem
-Wpisywanie kodu weryfikacji dwuetapowej w oknie lub odczyt kodu z poczty, kilka wyszukiwań naraz, filtr języka lekarza, typ wizyty (telekonsultacje), filtr pory dnia, automatyczna rezerwacja, edycja `.env` z okna, uruchamianie bez okna, serwowanie poza localhost.
+Wpisywanie kodu weryfikacji dwuetapowej w oknie lub odczyt kodu z poczty, filtr języka lekarza, typ wizyty (telekonsultacje), filtr pory dnia, automatyczna rezerwacja, edycja `.env` z okna, uruchamianie bez okna, serwowanie poza localhost.
 
 ## Ustalenia ze spike'a (zgłoszenie 01)
 - Pełna lista specjalizacji dla miasta pochodzi z `filters` bez `SpecialtyIds`. Nazwy trzeba przycinać ze spacji.

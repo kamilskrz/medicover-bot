@@ -105,6 +105,24 @@ button:disabled { opacity: 0.45; cursor: default; }
 .error { background: var(--bad-bg); }
 .warnings p, .error p { margin: 2px 0; }
 
+.panel[hidden] { display: none; }
+main > .warnings, main > .error { margin: 0; }
+main > [hidden] { display: none; }
+
+.searches { margin: 0; padding-left: 24px; }
+.searches li { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.searches li::marker { font-weight: 600; }
+.searches .info { display: inline-flex; flex-direction: column; vertical-align: middle; width: calc(100% - 200px); overflow-wrap: anywhere; }
+.searches button { padding: 4px 12px; margin-left: 8px; vertical-align: middle; }
+.searches li.editing { background: var(--warn-bg); }
+#list-hint { margin: 8px 0 0; }
+
+.results { display: grid; gap: 24px; }
+.results p { margin: 0; }
+.results h3 { margin: 0; font-size: 15px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.results h3 .hint { font-weight: 400; }
+.results .error { margin: 8px 0 0; }
+
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
 td.empty { color: var(--muted); }

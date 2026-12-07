@@ -1,5 +1,6 @@
-// Okno wyboru wyszukiwania. Czysty JS, bez bibliotek.
-// Kaskada: Miasto -> Specjalizacja -> Placówki -> Lekarze, plus zakres dat.
+// Okno wyboru wyszukiwań. Czysty JS, bez bibliotek.
+// Formularz (kaskada: Miasto -> Specjalizacja -> Placówki -> Lekarze, plus zakres dat) dodaje
+// wyszukiwania do listy; Start sprawdza całą listę, a terminy pokazujemy osobno dla każdego.
 // Stan bota czytamy z /api/state co ~2 s; listy opcji z /api/options (zob. app.py).
 "use strict";
 
@@ -60,7 +61,6 @@ class Picker {
     this.items = [];
     this.selected = new Map(); // id -> {id, name}
     this.message = "";
-    this.disabled = false;
     this.filter = this.el.querySelector(".filter");
     this.list = this.el.querySelector(".list");
     this.summary = this.el.querySelector(".summary");
@@ -87,16 +87,7 @@ class Picker {
     return this.values()[0] || null;
   }
 
-  setDisabled(disabled) {
-    if (this.disabled === disabled) return;
-    this.disabled = disabled;
-    this.filter.disabled = disabled;
-    this.el.classList.toggle("disabled", disabled);
-    this.render();
-  }
-
   toggle(input) {
-    if (this.disabled) return;
     const item = this.items.find((o) => o.id === input.value);
     if (!item) return;
     if (!this.multi) this.selected = new Map([[item.id, item]]);
@@ -123,7 +114,6 @@ class Picker {
       input.name = this.el.id;
       input.value = o.id;
       input.checked = this.selected.has(o.id);
-      input.disabled = this.disabled;
       const span = document.createElement("span");
       span.textContent = o.name;
       label.append(input, span);
@@ -144,11 +134,13 @@ const region = new Picker("pick-region", false, onRegionChange);
 const specialty = new Picker("pick-specialty", false, onSpecialtyChange);
 const clinics = new Picker("pick-clinics", true, onClinicsChange);
 const doctors = new Picker("pick-doctors", true, updateButtons);
-const pickers = [region, specialty, clinics, doctors];
 
 let formSeq = 0; // każda zmiana kaskady unieważnia odpowiedzi na wcześniejsze zapytania
+let loadingSeq = null; // formSeq, przy którym applySearch jeszcze wypełnia formularz
 let status = null;
-let locked = null; // aktywne wyszukiwanie pokazane w zablokowanym formularzu
+let list = []; // wyszukiwania do sprawdzania (w formacie API)
+let running = false; // bot sprawdza listę: nie można jej zmieniać
+let editing = null; // pozycja listy poprawiana w formularzu
 let regionsLoaded = false;
 let regionsTried = 0;
 let regionsLoading = false;
@@ -246,7 +238,7 @@ async function loadRegions() {
   const seq = formSeq;
   try {
     const o = await fetchOptions();
-    if (seq !== formSeq || locked) return;
+    if (seq !== formSeq) return;
     region.setItems(o.regions, "Brak miast");
     regionsLoaded = true;
     showError("");
@@ -260,30 +252,36 @@ async function loadRegions() {
   }
 }
 
-// Zapamiętane wyszukiwanie (last_search.json) przywrócone przez serwer względem aktualnych list,
-// z ostrzeżeniami o pozycjach, które wypadły. Tylko wypełnia formularz: Start naciska użytkownik.
-// Aktywne wyszukiwanie (zablokowany formularz) i wybór użytkownika mają pierwszeństwo.
+// Zapamiętane wyszukiwania (last_search.json) przywrócone przez serwer względem aktualnych list,
+// z ostrzeżeniami o pozycjach, które wypadły. Tylko wypełniają listę: Start naciska użytkownik.
+// Trwające sprawdzanie i lista ułożona przez użytkownika mają pierwszeństwo.
 async function loadSavedSearch() {
   savedChecked = true;
   let saved;
   try {
     saved = await api("/api/saved-search");
   } catch (e) {
-    return; // brak zapamiętanego wyszukiwania nie jest błędem okna
+    return; // brak zapamiętanych wyszukiwań nie jest błędem okna
   }
-  if (locked || region.value()) return;
-  const warnings = saved.warnings || [];
-  if (saved.search) await applySearch(saved.search, warnings);
-  else showWarnings(warnings);
+  if (running || list.length) return;
+  list = saved.searches || [];
+  showWarnings(saved.warnings);
+  renderList();
 }
 
-// Ustawia formularz na wyszukiwanie: ładuje kolejne poziomy kaskady i zaznacza to, co nadal
-// jest na listach. Używane po Stop (odblokowanie filtrów) i do wstępnego wypełnienia
-// zapamiętanym wyszukiwaniem; `extraWarnings` to ostrzeżenia z przywracania po stronie serwera.
-async function applySearch(s, extraWarnings) {
+// Ustawia formularz na wyszukiwanie (edycja pozycji listy): ładuje kolejne poziomy kaskady
+// i zaznacza to, co nadal jest na listach.
+async function applySearch(s) {
   const seq = ++formSeq;
-  const warnings = [...(extraWarnings || [])];
+  const warnings = [];
   showError("");
+  // Do końca ładowania nie ma w formularzu poprzedniego wyboru i nie da się go zapisać.
+  loadingSeq = seq;
+  region.setSelected([]);
+  resetBelowRegion();
+  $("date-from").value = s.date_from || "";
+  $("date-to").value = s.date_to || "";
+  updateButtons();
   try {
     const top = await fetchOptions();
     if (seq !== formSeq) return;
@@ -329,39 +327,19 @@ async function applySearch(s, extraWarnings) {
     showError(e.message);
   } finally {
     if (seq === formSeq) {
-      $("date-from").value = s.date_from || "";
-      $("date-to").value = s.date_to || "";
+      loadingSeq = null;
       showWarnings(warnings);
       updateButtons();
     }
   }
 }
 
-// Zablokowany formularz pokazuje tylko wartości aktywnego wyszukiwania.
-function showLocked(s) {
-  formSeq++; // odpowiedzi na wcześniejsze zapytania nie nadpiszą zablokowanego widoku
-  const items = [[region, [s.region]], [specialty, [s.specialty]], [clinics, s.clinics], [doctors, s.doctors]];
-  for (const [picker, values] of items) {
-    picker.setItems(values, picker.multi ? "Dowolne" : "");
-    picker.setSelected(values);
-  }
-  $("date-from").value = s.date_from || "";
-  $("date-to").value = s.date_to || "";
-}
+// --- lista wyszukiwań ---
 
-function setLocked(isLocked) {
-  for (const p of pickers) p.setDisabled(isLocked);
-  $("date-from").disabled = isLocked;
-  $("date-to").disabled = isLocked;
-}
-
-function updateButtons() {
-  $("start").disabled = !!locked || status !== "ready" || !region.value() || !specialty.value();
-  $("stop").disabled = !locked;
-}
-
-$("start").addEventListener("click", async () => {
-  const body = {
+// Wyszukiwanie z formularza albo null, gdy brakuje miasta lub specjalizacji.
+function formSearch() {
+  if (!region.value() || !specialty.value()) return null;
+  return {
     region: region.value(),
     specialty: specialty.value(),
     clinics: clinics.values(),
@@ -369,13 +347,126 @@ $("start").addEventListener("click", async () => {
     date_from: $("date-from").value || null,
     date_to: $("date-to").value || null,
   };
-  if (body.date_from && body.date_to && body.date_from > body.date_to) {
+}
+
+// Te same filtry bez względu na kolejność zaznaczania.
+function searchKey(s) {
+  const ids = (options) => options.map((o) => o.id).sort();
+  return JSON.stringify([s.region.id, s.specialty.id, ids(s.clinics), ids(s.doctors), s.date_from, s.date_to]);
+}
+
+const searchTitle = (s) => `${s.specialty.name} – ${s.region.name}`;
+
+function searchDetails(s) {
+  const names = (options, any) => (options.length ? options.map((o) => o.name).join(", ") : any);
+  let dates = "dowolny termin";
+  if (s.date_from && s.date_to) dates = `${s.date_from} – ${s.date_to}`;
+  else if (s.date_from) dates = `od ${s.date_from}`;
+  else if (s.date_to) dates = `do ${s.date_to}`;
+  return [names(s.clinics, "dowolna placówka"), names(s.doctors, "dowolny lekarz"), dates].join(" · ");
+}
+
+const el = (tag, props, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+
+function renderList() {
+  const items = list.map((s) => {
+    const item = el("li", { className: s === editing ? "editing" : "" },
+      el("div", { className: "info" },
+        el("strong", { textContent: searchTitle(s) }),
+        el("span", { className: "hint", textContent: searchDetails(s) })));
+    if (!running) {
+      item.append(
+        el("button", { textContent: "Edytuj", onclick: () => editSearch(s) }),
+        el("button", { textContent: "Usuń", onclick: () => removeSearch(s) }));
+    }
+    return item;
+  });
+  $("searches").replaceChildren(...items);
+  $("form-panel").hidden = running;
+  $("form-title").textContent = editing ? "Edycja wyszukiwania" : "Nowe wyszukiwanie";
+  $("add").textContent = editing ? "Zapisz zmiany" : "Dodaj do listy";
+  $("cancel-edit").hidden = !editing;
+  updateButtons();
+}
+
+// Co zrobi Start: sprawdza listę, a przy pustej liście samo wyszukiwanie z formularza.
+function toStart() {
+  if (list.length) return list;
+  const s = formSearch();
+  return s ? [s] : [];
+}
+
+function updateButtons() {
+  const current = formSearch();
+  $("add").disabled = !current || loadingSeq === formSeq;
+  $("start").disabled = running || !!editing || status !== "ready" || !toStart().length;
+  $("stop").disabled = !running;
+
+  let hint = "";
+  if (!list.length) hint = "Lista jest pusta – Start sprawdzi wyszukiwanie z formularza.";
+  else if (!running && editing) hint = "Zapisz albo anuluj edycję, żeby wystartować.";
+  else if (!running && current && !list.some((s) => searchKey(s) === searchKey(current))) {
+    hint = "Wybór w formularzu nie jest na liście – Start go pominie.";
+  }
+  $("list-hint").textContent = hint;
+}
+
+function checkDates(s) {
+  if (s.date_from && s.date_to && s.date_from > s.date_to) {
     showError("Data „od” jest późniejsza niż data „do”.");
+    return false;
+  }
+  return true;
+}
+
+function addSearch() {
+  const s = formSearch();
+  if (!s || !checkDates(s)) return;
+  if (list.some((other) => other !== editing && searchKey(other) === searchKey(s))) {
+    showError("To wyszukiwanie jest już na liście.");
     return;
   }
+  if (editing) list = list.map((other) => (other === editing ? s : other));
+  else list.push(s);
+  editing = null;
+  showError("");
+  showWarnings([]);
+  renderList();
+}
+
+function editSearch(s) {
+  editing = s;
+  renderList();
+  $("form-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+  applySearch(s);
+}
+
+function removeSearch(s) {
+  list = list.filter((other) => other !== s);
+  if (editing === s) editing = null;
+  renderList();
+}
+
+$("add").addEventListener("click", addSearch);
+$("cancel-edit").addEventListener("click", () => {
+  editing = null;
+  showError("");
+  renderList();
+});
+$("date-from").addEventListener("input", updateButtons);
+$("date-to").addEventListener("input", updateButtons);
+
+$("start").addEventListener("click", async () => {
+  const searches = toStart();
+  if (!searches.every(checkDates)) return;
   $("start").disabled = true;
   try {
-    await post("/api/start", body);
+    await post("/api/start", { searches });
+    list = searches;
     showError("");
     showWarnings([]);
   } catch (e) {
@@ -399,9 +490,10 @@ $("stop").addEventListener("click", async () => {
 function renderStatus(st) {
   let text = STATUS_TEXT[st.status] || st.status;
   if (st.status === "checking") {
-    text += st.last_check ? ` (ostatnie sprawdzenie: ${st.last_check.slice(11, 19)})` : " (pierwsze sprawdzenie w toku)";
+    const last = st.searches.map((e) => e.last_check).filter(Boolean).sort().pop();
+    text += last ? ` (ostatnie sprawdzenie: ${last.slice(11, 19)})` : " (pierwsze sprawdzenie w toku)";
   }
-  if ((st.status === "login_required" || st.status === "manual_login") && st.search) {
+  if ((st.status === "login_required" || st.status === "manual_login") && st.searches.length) {
     text += " – sprawdzanie wstrzymane";
   }
   $("status-text").textContent = text;
@@ -423,25 +515,39 @@ $("manual-login").addEventListener("click", async () => {
   refresh();
 });
 
-function renderSlots(st) {
-  const body = $("slots");
-  body.replaceChildren();
-  if (!st.slots.length) {
+function slotsTable(entry) {
+  const head = el("tr", {}, ...["Data", "Godzina", "Lekarz", "Placówka"].map((t) => el("th", { textContent: t })));
+  const rows = entry.slots.map((s) =>
+    el("tr", {}, ...[s.date, s.time, s.doctor, s.clinic].map((value) => el("td", { textContent: value }))));
+  if (!rows.length) {
     let text = "Brak terminów w zakresie";
-    if (!st.search) text = "Brak aktywnego wyszukiwania";
-    else if (!st.last_check) text = "Czekam na pierwsze sprawdzenie…";
-    const tr = document.createElement("tr");
-    tr.append(Object.assign(document.createElement("td"), { colSpan: 4, className: "empty", textContent: text }));
-    body.append(tr);
-    return;
+    if (!entry.last_check) text = entry.error ? "Brak wyniku" : "Czekam na pierwsze sprawdzenie…";
+    rows.push(el("tr", {}, el("td", { colSpan: 4, className: "empty", textContent: text })));
   }
-  for (const s of st.slots) {
-    const tr = document.createElement("tr");
-    for (const value of [s.date, s.time, s.doctor, s.clinic]) {
-      tr.append(Object.assign(document.createElement("td"), { textContent: value }));
-    }
-    body.append(tr);
+  return el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows));
+}
+
+function resultBlock(entry) {
+  const meta = entry.last_check ? `terminy: ${entry.slots.length}, sprawdzono ${entry.last_check.slice(11, 19)}` : "";
+  const block = el("article", {},
+    el("h3", {}, searchTitle(entry.search), el("span", { className: "hint", textContent: meta })),
+    el("div", { className: "hint", textContent: searchDetails(entry.search) }));
+  if (entry.error) {
+    block.append(el("div", { className: "error", textContent: `Ostatnie sprawdzenie nieudane: ${entry.error}` }));
   }
+  block.append(slotsTable(entry));
+  return block;
+}
+
+let shownResults = null; // przerysowujemy tylko po zmianie, żeby nie gubić zaznaczenia tekstu
+
+function renderResults(st) {
+  const json = JSON.stringify(st.searches);
+  if (json === shownResults) return;
+  shownResults = json;
+  const blocks = st.searches.map(resultBlock);
+  if (!blocks.length) blocks.push(el("p", { className: "hint", textContent: "Brak aktywnego wyszukiwania" }));
+  $("results").replaceChildren(...blocks);
 }
 
 function renderLog(st) {
@@ -456,20 +562,23 @@ function renderLog(st) {
 function render(st) {
   status = st.status;
   renderStatus(st);
-  renderSlots(st);
+  renderResults(st);
   renderLog(st);
 
-  if (st.search) {
-    // Aktywne wyszukiwanie (także wstrzymane przez wymagane logowanie): filtry zablokowane.
-    if (!locked || JSON.stringify(locked) !== JSON.stringify(st.search)) showLocked(st.search);
-    locked = st.search;
-    setLocked(true);
-  } else if (locked) {
-    const previous = locked;
-    locked = null;
-    setLocked(false);
-    applySearch(previous); // przywróć pełne listy, zostawiając wybór z zakończonego wyszukiwania
-  } else if (!regionsLoaded && !regionsLoading && (status === "ready" || status === "checking") && Date.now() - regionsTried > REGIONS_RETRY_MS) {
+  const active = st.searches.map((e) => e.search);
+  if (active.length) {
+    // Trwa sprawdzanie (także wstrzymane przez wymagane logowanie): listy nie można zmieniać.
+    if (!running || JSON.stringify(list) !== JSON.stringify(active)) {
+      running = true;
+      editing = null;
+      list = active;
+      renderList();
+    }
+  } else if (running) {
+    running = false; // po Stop lista zostaje do poprawienia
+    renderList();
+  }
+  if (!regionsLoaded && !regionsLoading && (status === "ready" || status === "checking") && Date.now() - regionsTried > REGIONS_RETRY_MS) {
     loadRegions();
   }
   updateButtons();
@@ -492,4 +601,5 @@ async function refresh() {
 
 region.setItems([], "Czekam na połączenie z Medicover…");
 resetBelowRegion();
+renderList();
 refresh();

@@ -1,10 +1,10 @@
 # Medicover bot
 
-Lokalna aplikacja, która pilnuje wolnych terminów w Medicover Online. Wybierasz w oknie przeglądarki miasto, specjalizację i opcjonalnie placówki, lekarzy oraz zakres dat. Bot co minutę sprawdza dostępność i alarmuje dźwiękiem, powiadomieniem macOS i opcjonalnie mailem, gdy pojawi się **nowy** termin. Terminów nie rezerwuje.
+Lokalna aplikacja, która pilnuje wolnych terminów w Medicover Online. Układasz w oknie przeglądarki listę wyszukiwań: każde to miasto, specjalizacja i opcjonalnie placówki, lekarze oraz zakres dat. Bot co minutę sprawdza dostępność dla każdego z nich i alarmuje dźwiękiem, powiadomieniem macOS i opcjonalnie mailem, gdy pojawi się **nowy** termin. Terminów nie rezerwuje.
 
 > **Projekt w całości zbudowany z AI.** Cały kod, testy, specyfikacja, zgłoszenia, ADR i ta dokumentacja powstały w pracy z [Claude Code](https://claude.com/claude-code). Moja rola: pomysł, decyzje produktowe i techniczne, prowadzenie agenta, review i testy na żywym koncie.
 >
-> **Czas:** [[4h]] · **Rozmiar:** ok. 1,8 tys. linii kodu aplikacji + 86 testów (pytest)
+> **Czas:** [[4h]] · **Rozmiar:** ok. 2,2 tys. linii kodu aplikacji + 111 testów (pytest)
 
 ## Stos
 
@@ -39,9 +39,9 @@ przeglądarka (okno)  ──HTTP/JSON──▶  Flask (app.py, 127.0.0.1)
 | [bot.py](bot.py) | punkt wejścia, tryby `setup` i `sniff`, logowanie i przechwytywanie tokenu |
 | [worker.py](worker.py) | wątek roboczy: jedyny użytkownik Playwrighta, kolejka poleceń, cykl sprawdzeń, odnawianie sesji |
 | [search.py](search.py) | czysta logika: parametry zapytań, kaskada filtrów, zakres dat, wykrywanie nowych terminów |
-| [app.py](app.py) + [static/](static/) | serwer Flask i okno wyboru wyszukiwania |
+| [app.py](app.py) + [static/](static/) | serwer Flask i okno z listą wyszukiwań |
 | [alarm.py](alarm.py) | dźwięk, powiadomienie macOS, mail |
-| [last_search.py](last_search.py) | zapamiętanie ostatniego wyszukiwania i odrzucenie nieaktualnych lekarzy/placówek |
+| [last_search.py](last_search.py) | zapamiętanie listy wyszukiwań i odrzucenie nieaktualnych lekarzy/placówek |
 
 Kilka decyzji wartych uwagi:
 
@@ -85,16 +85,19 @@ python bot.py
 
 1. W przeglądarce otworzy się okno bota (adres `127.0.0.1`, dostępny tylko lokalnie).
 2. Poczekaj na status „Gotowy”. Wybierz **miasto** i **specjalizację** (obowiązkowe), a opcjonalnie **placówki**, **lekarzy** i **zakres dat**. Listy pochodzą na żywo z Medicover i zawężają się kaskadowo.
-3. **Start** uruchamia sprawdzanie, a **Stop** je zatrzymuje i odblokowuje filtry.
-4. Alarm włącza się tylko dla nowych terminów. Aktualne terminy widać w tabeli w oknie.
+3. Kliknij **Dodaj do listy** i w razie potrzeby dodaj kolejne wyszukiwania. Pozycje można poprawić (**Edytuj**) albo skasować (**Usuń**).
+4. **Start** sprawdza całą listę (przy pustej liście: samo wyszukiwanie z formularza), a **Stop** zatrzymuje sprawdzanie i pozwala znów zmieniać listę.
+5. Alarm włącza się tylko dla nowych terminów, osobno dla każdego wyszukiwania. Aktualne terminy widać w oknie, w osobnej tabeli dla każdego wyszukiwania.
+
+Każde wyszukiwanie to osobne zapytanie do Medicover w każdej rundzie, więc długa lista oznacza większy ruch na koncie.
 
 Zamknięcie karty nie zatrzymuje bota: otwórz ją ponownie, a zobaczysz bieżący stan. Aplikację kończy **Ctrl+C** w terminalu.
 
-Ostatnie wyszukiwanie zapisuje się w `last_search.json` i wypełnia formularz przy kolejnym uruchomieniu. Jeśli jakiś lekarz lub placówka zniknęli z oferty, okno pokaże ostrzeżenie.
+Przy starcie sprawdzania lista zapisuje się w `last_search.json` i wraca przy kolejnym uruchomieniu. Jeśli jakiś lekarz lub placówka zniknęli z oferty, okno pokaże ostrzeżenie.
 
 ### Gdy sesja wygaśnie
 
-Bot najpierw loguje się automatycznie. Jeśli Medicover poprosi o kod albo logowanie się nie uda, sprawdzanie zostaje wstrzymane i dostajesz cichy alarm. Wtedy w oknie kliknij **Zaloguj ręcznie**: otworzy się widoczna przeglądarka. Zaloguj się, wpisz kod i zaznacz „Dodaj do zaufanych urządzeń”. Po zalogowaniu bot sam wznowi wyszukiwanie.
+Bot najpierw loguje się automatycznie. Jeśli Medicover poprosi o kod albo logowanie się nie uda, sprawdzanie zostaje wstrzymane i dostajesz cichy alarm. Wtedy w oknie kliknij **Zaloguj ręcznie**: otworzy się widoczna przeglądarka. Zaloguj się, wpisz kod i zaznacz „Dodaj do zaufanych urządzeń”. Po zalogowaniu bot sam wznowi sprawdzanie.
 
 ### Diagnostyka
 
@@ -107,4 +110,4 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-86 testów pokrywa czystą logikę wyszukiwania, wątek roboczy (z atrapą przeglądarki), endpointy Flaska, alarm i zapamiętane wyszukiwanie. Testów na prawdziwym Medicover nie ma: ten zakres sprawdzałem ręcznie na żywym koncie.
+111 testów pokrywa czystą logikę wyszukiwania, wątek roboczy (z atrapą przeglądarki), endpointy Flaska, alarm i zapamiętane wyszukiwania. Testów na prawdziwym Medicover nie ma: ten zakres sprawdzałem ręcznie na żywym koncie.
