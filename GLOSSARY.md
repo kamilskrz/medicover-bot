@@ -5,7 +5,7 @@ Lokalna aplikacja, która cyklicznie sprawdza w Medicover Online dostępność t
 ## Filtry
 
 **Wyszukiwanie**:
-Komplet filtrów (miasto, specjalizacja, placówki, lekarze, zakres dat), których pilnuje bot. W danym momencie aktywne jest najwyżej jedno.
+Komplet filtrów (miasto, specjalizacja, placówki, lekarze, zakres dat), których pilnuje bot. Użytkownik układa listę wyszukiwań, a po starcie wszystkie są aktywne naraz.
 _Avoid_: zapytanie, search, konfiguracja
 
 **Miasto**:
@@ -39,7 +39,7 @@ Wolne miejsce na wizytę u konkretnego lekarza, w konkretnej placówce, w konkre
 _Avoid_: slot, wizyta, wolne miejsce
 
 **Sprawdzenie**:
-Pojedyncze odpytanie Medicover o terminy pasujące do aktywnego wyszukiwania.
+Pojedyncze odpytanie Medicover o terminy pasujące do jednego aktywnego wyszukiwania. Bot co jakiś czas robi rundę: po jednym sprawdzeniu dla każdego.
 _Avoid_: odświeżenie, poll, iteracja
 
 **Alarm**:

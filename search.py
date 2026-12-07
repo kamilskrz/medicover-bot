@@ -89,6 +89,14 @@ class Restored:
     warnings: tuple[str, ...] = field(default=())
 
 
+@dataclass(frozen=True)
+class RestoredList:
+    """Wynik przywracania całej zapamiętanej listy wyszukiwań."""
+
+    searches: tuple[Search, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
 def parse_filter_options(data: dict) -> FilterOptions:
     """Odpowiedź `search-appointments/filters` -> FilterOptions."""
 

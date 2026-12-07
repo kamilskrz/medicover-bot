@@ -7,7 +7,7 @@ from datetime import date, datetime
 import pytest
 
 import app
-from search import FilterOptions, Option, Restored, Search, Slot
+from search import FilterOptions, Option, RestoredList, Search, Slot
 from worker import ApiError, LoginRequired
 
 SZCZECIN = Option("206", "Szczecin")
@@ -21,7 +21,7 @@ class FakeWorker:
 
     def __init__(self, snapshot=None, options=None, error=None):
         self._snapshot = snapshot or {
-            "status": "ready", "search": None, "slots": [], "last_check": None, "log": [],
+            "status": "ready", "searches": [], "log": [],
         }
         self.options = options or FilterOptions()
         self.error = error
@@ -42,10 +42,10 @@ class FakeWorker:
             fut.set_result(self.options)
         return fut
 
-    def start_search(self, search):
-        self.started.append(search)
+    def start_searches(self, searches):
+        self.started.append(tuple(searches))
 
-    def stop_search(self):
+    def stop_searches(self):
         self.stops += 1
 
     def manual_login(self):
@@ -69,6 +69,10 @@ def start_body(**overrides):
     return body
 
 
+def start(client, *items):
+    return client.post("/api/start", json={"searches": list(items)})
+
+
 # --- strona ---
 
 def test_index_serves_page_without_external_resources():
@@ -82,13 +86,16 @@ def test_index_serves_page_without_external_resources():
 # --- stan ---
 
 def test_state_serializes_snapshot():
-    search = Search(SZCZECIN, NEUROLOG, (MALCZEWSKIEGO,), (), date(2026, 10, 20), None)
+    first = Search(SZCZECIN, NEUROLOG, (MALCZEWSKIEGO,), (), date(2026, 10, 20), None)
+    second = Search(SZCZECIN, NEUROLOG)
     slot = Slot(datetime(2026, 10, 21, 15, 40), KOWALSKI, MALCZEWSKIEGO, NEUROLOG)
+    checked = datetime(2026, 10, 15, 14, 5, 12)
     worker = FakeWorker(snapshot={
         "status": "checking",
-        "search": search,
-        "slots": [slot],
-        "last_check": datetime(2026, 10, 15, 14, 5, 12),
+        "searches": [
+            {"search": first, "slots": [slot], "last_check": checked, "error": None},
+            {"search": second, "slots": [], "last_check": None, "error": "API zwróciło 500"},
+        ],
         "log": ["[14:05:12] Sprawdzenie: terminy w zakresie: 1."],
     })
 
@@ -96,29 +103,32 @@ def test_state_serializes_snapshot():
 
     assert data == {
         "status": "checking",
-        "search": {
-            "region": {"id": "206", "name": "Szczecin"},
-            "specialty": {"id": "16", "name": "Neurolog dorośli"},
-            "clinics": [{"id": "74640", "name": "Medicover Malczewskiego"}],
-            "doctors": [],
-            "date_from": "2026-10-20",
-            "date_to": None,
-        },
-        "slots": [{
-            "date": "2026-10-21", "time": "15:40",
-            "doctor": "Kowalski Jan", "clinic": "Medicover Malczewskiego",
-        }],
-        "last_check": "2026-10-15T14:05:12",
+        "searches": [
+            {
+                "search": {
+                    "region": {"id": "206", "name": "Szczecin"},
+                    "specialty": {"id": "16", "name": "Neurolog dorośli"},
+                    "clinics": [{"id": "74640", "name": "Medicover Malczewskiego"}],
+                    "doctors": [],
+                    "date_from": "2026-10-20",
+                    "date_to": None,
+                },
+                "slots": [{
+                    "date": "2026-10-21", "time": "15:40",
+                    "doctor": "Kowalski Jan", "clinic": "Medicover Malczewskiego",
+                }],
+                "last_check": "2026-10-15T14:05:12",
+                "error": None,
+            },
+            {"search": second.to_dict(), "slots": [], "last_check": None, "error": "API zwróciło 500"},
+        ],
         "log": ["[14:05:12] Sprawdzenie: terminy w zakresie: 1."],
     }
 
 
-def test_state_without_search_and_check():
+def test_state_without_searches():
     data = client_for(FakeWorker()).get("/api/state").get_json()
-    assert data["status"] == "ready"
-    assert data["search"] is None
-    assert data["slots"] == []
-    assert data["last_check"] is None
+    assert data == {"status": "ready", "searches": [], "log": []}
 
 
 # --- opcje ---
@@ -182,29 +192,31 @@ def test_options_timeout_is_readable_error(monkeypatch):
 
 # --- start ---
 
+FULL = Search(SZCZECIN, NEUROLOG, (MALCZEWSKIEGO,), (KOWALSKI,), date(2026, 10, 20), date(2026, 11, 30))
+
+
 def test_start_builds_search():
     worker = FakeWorker()
-    resp = client_for(worker).post("/api/start", json=start_body())
+    resp = start(client_for(worker), start_body())
     assert resp.status_code == 200
-    assert worker.started == [
-        Search(SZCZECIN, NEUROLOG, (MALCZEWSKIEGO,), (KOWALSKI,), date(2026, 10, 20), date(2026, 11, 30))
-    ]
+    assert worker.started == [(FULL,)]
 
 
-def test_start_without_optional_fields():
+def test_start_several_searches_without_duplicates():
     worker = FakeWorker()
-    body = start_body(clinics=[], doctors=[], date_from=None, date_to="")
-    assert client_for(worker).post("/api/start", json=body).status_code == 200
-    assert worker.started == [Search(SZCZECIN, NEUROLOG)]
+    bare = start_body(clinics=[], doctors=[], date_from=None, date_to="")
+    resp = start(client_for(worker), start_body(), bare, start_body())
+    assert resp.status_code == 200
+    assert worker.started == [(FULL, Search(SZCZECIN, NEUROLOG))]
+    assert len(resp.get_json()["searches"]) == 2
 
 
 def test_start_same_day_range_is_ok():
-    worker = FakeWorker()
     body = start_body(date_from="2026-10-20", date_to="2026-10-20")
-    assert client_for(worker).post("/api/start", json=body).status_code == 200
+    assert start(client_for(FakeWorker()), body).status_code == 200
 
 
-@pytest.mark.parametrize("body, message", [
+@pytest.mark.parametrize("item, message", [
     (start_body(region=None), "miasto"),
     (start_body(region={"id": "", "name": "Szczecin"}), "miasto"),
     (start_body(specialty=None), "specjalizację"),
@@ -213,12 +225,23 @@ def test_start_same_day_range_is_ok():
     (start_body(clinics="74640"), "lista"),
     (None, "Brak danych"),
 ])
-def test_start_validation(body, message):
+def test_start_validation(item, message):
+    worker = FakeWorker()
+    resp = start(client_for(worker), start_body(), item)
+    assert resp.status_code == 400
+    error = resp.get_json()["error"]
+    assert error.startswith("Wyszukiwanie 2: ")
+    assert message.lower() in error.lower()
+    assert worker.started == []
+
+
+@pytest.mark.parametrize("body", [None, {}, {"searches": []}, {"searches": "x"}, start_body()])
+def test_start_without_search_list(body):
     worker = FakeWorker()
     client = client_for(worker)
     resp = client.post("/api/start", json=body) if body is not None else client.post("/api/start")
     assert resp.status_code == 400
-    assert message.lower() in resp.get_json()["error"].lower()
+    assert "Brak danych" in resp.get_json()["error"]
     assert worker.started == []
 
 
@@ -235,7 +258,7 @@ def test_stop_calls_worker():
 
 def test_login_calls_worker_manual_login():
     worker = FakeWorker(snapshot={
-        "status": "login_required", "search": None, "slots": [], "last_check": None, "log": [],
+        "status": "login_required", "searches": [], "log": [],
     })
     resp = client_for(worker).post("/api/login")
     assert resp.status_code == 200
@@ -245,22 +268,22 @@ def test_login_calls_worker_manual_login():
 
 def test_state_serializes_manual_login_status():
     worker = FakeWorker(snapshot={
-        "status": "manual_login", "search": Search(SZCZECIN, NEUROLOG), "slots": [], "last_check": None, "log": [],
+        "status": "manual_login", "searches": [{"search": Search(SZCZECIN, NEUROLOG)}], "log": [],
     })
     data = client_for(worker).get("/api/state").get_json()
     assert data["status"] == "manual_login"
-    assert data["search"]["region"] == {"id": "206", "name": "Szczecin"}
+    assert data["searches"][0]["search"]["region"] == {"id": "206", "name": "Szczecin"}
 
 
 # --- punkt podpięcia dla 07 ---
 
 def test_saved_search_is_empty_by_default():
     data = client_for(FakeWorker()).get("/api/saved-search").get_json()
-    assert data == {"search": None, "warnings": []}
+    assert data == {"searches": [], "warnings": []}
 
 
 def test_saved_search_uses_restore_hook():
-    restored = Restored(Search(SZCZECIN, NEUROLOG), ("Lekarz X nie jest już dostępny – usunięto z filtrów",))
+    restored = RestoredList((Search(SZCZECIN, NEUROLOG),), ("Lekarz X nie jest już dostępny – usunięto z filtrów",))
     data = client_for(FakeWorker(), restore_saved=lambda: restored).get("/api/saved-search").get_json()
-    assert data["search"]["region"] == {"id": "206", "name": "Szczecin"}
+    assert data["searches"][0]["region"] == {"id": "206", "name": "Szczecin"}
     assert data["warnings"] == ["Lekarz X nie jest już dostępny – usunięto z filtrów"]

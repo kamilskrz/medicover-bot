@@ -2,8 +2,9 @@
 
 Synchroniczne API Playwrighta nie działa między wątkami, więc przeglądarka żyje w całości
 w wątku `Worker`. Inne wątki (później serwer Flask) zlecają mu pracę przez kolejkę poleceń
-(`load_options`, `start_search`, `stop_search`, `manual_login`, `shutdown`) i czytają stan
-przez `snapshot()`.
+(`load_options`, `start_searches`, `stop_searches`, `manual_login`, `shutdown`) i czytają stan
+przez `snapshot()`. Aktywnych wyszukiwań może być kilka naraz: w jednym obiegu sprawdzamy
+je po kolei, jednym zapytaniem do API na każde.
 
 Słownictwo: GLOSSARY.md. Kontekst: docs/adr/0001-*.md.
 """
@@ -16,7 +17,7 @@ import threading
 import time
 from concurrent.futures import Future
 from datetime import date, datetime
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Optional, Sequence
 from urllib.parse import urlencode
 
 import bot
@@ -132,7 +133,7 @@ class Worker(threading.Thread):
     def __init__(self, on_check: Optional[Callable[[Search, list], None]] = None,
                  on_login_required: Optional[Callable[[], None]] = None,
                  browser_factory: Callable[[], object] = PlaywrightBrowser,
-                 on_search_start: Optional[Callable[[Search], None]] = None,
+                 on_search_start: Optional[Callable[[tuple], None]] = None,
                  manual_login_timeout: float = MANUAL_LOGIN_TIMEOUT):
         super().__init__(name="playwright-worker", daemon=True)
         self._on_check = on_check
@@ -146,9 +147,8 @@ class Worker(threading.Thread):
         # Stan widoczny dla innych wątków - tylko pod self._lock.
         self._lock = threading.Lock()
         self._status = CONNECTING
-        self._search: Optional[Search] = None
-        self._slots: list = []
-        self._last_check: Optional[datetime] = None
+        # Po jednym wpisie na aktywne wyszukiwanie: {search, slots, last_check, error}.
+        self._searches: list = []
         self._log = collections.deque(maxlen=LOG_LINES)
 
         # Stan wewnętrzny wątku roboczego (tylko z run()).
@@ -166,25 +166,23 @@ class Worker(threading.Thread):
         self._commands.put(("options", (region_id, specialty_id, tuple(clinic_ids)), fut))
         return fut
 
-    def start_search(self, search: Search):
-        """Uruchamia sprawdzanie wyszukiwania (pierwsze sprawdzenie od razu)."""
-        self._commands.put(("start", search, None))
+    def start_searches(self, searches: Sequence[Search]):
+        """Uruchamia sprawdzanie wyszukiwań (pierwsze sprawdzenie od razu). Zastępują poprzednie."""
+        self._commands.put(("start", tuple(searches), None))
 
-    def stop_search(self):
+    def stop_searches(self):
         self._commands.put(("stop", None, None))
 
     def manual_login(self):
         """Otwiera widoczną przeglądarkę do ręcznego logowania (tylko w stanie `login_required`).
-        Po zalogowaniu wątek wraca do headless i wznawia wstrzymane wyszukiwanie."""
+        Po zalogowaniu wątek wraca do headless i wznawia wstrzymane wyszukiwania."""
         self._commands.put(("login", None, None))
 
     def snapshot(self) -> dict:
         with self._lock:
             return {
                 "status": self._status,
-                "search": self._search,
-                "slots": list(self._slots),
-                "last_check": self._last_check,
+                "searches": [{**entry, "slots": list(entry["slots"])} for entry in self._searches],
                 "log": list(self._log),
             }
 
@@ -235,7 +233,7 @@ class Worker(threading.Thread):
     def _loop(self):
         while True:
             timeout = None  # bez aktywnego wyszukiwania czekamy tylko na polecenia
-            if self._search is not None and self._status == CHECKING:
+            if self._searches and self._status == CHECKING:
                 timeout = max(0.0, self._next_check - time.monotonic())
             try:
                 kind, arg, fut = self._commands.get(timeout=timeout)
@@ -253,9 +251,9 @@ class Worker(threading.Thread):
         if kind == "options":
             self._load_options(arg, fut)
         elif kind == "start":
-            self._begin_search(arg)
+            self._begin_searches(arg)
         elif kind == "stop":
-            self._end_search()
+            self._end_searches()
         elif kind == "login":
             if self._status == MANUAL_LOGIN:
                 bot.log("Ręczne logowanie już trwa - czekam na zalogowanie w przeglądarce.")
@@ -274,24 +272,24 @@ class Worker(threading.Thread):
             if fut is not None and not fut.done():
                 fut.set_exception(RuntimeError("Wątek roboczy został zatrzymany."))
 
-    def _begin_search(self, search: Search):
+    def _begin_searches(self, searches: tuple):
         with self._lock:
-            self._search = search
-            self._slots = []
-            self._last_check = None
+            self._searches = [{"search": s, "slots": [], "last_check": None, "error": None}
+                              for s in searches]
             if self._status not in (LOGIN_REQUIRED, MANUAL_LOGIN):
                 self._status = CHECKING
         self._next_check = time.monotonic()  # pierwsze sprawdzenie od razu
-        bot.log(f"Start wyszukiwania: {search.specialty.name}, {search.region.name}.")
+        for number, search in enumerate(searches, 1):
+            bot.log(f"Start wyszukiwania {number}: {search.specialty.name}, {search.region.name}.")
         if self._on_search_start:
             try:
-                self._on_search_start(search)
+                self._on_search_start(searches)
             except Exception as e:  # noqa: BLE001
                 bot.log(f"Błąd obsługi startu wyszukiwania: {e}")
 
-    def _end_search(self):
+    def _end_searches(self):
         with self._lock:
-            self._search = None
+            self._searches = []
             if self._status == CHECKING:
                 self._status = READY
         bot.log("Zatrzymano sprawdzanie.")
@@ -314,23 +312,37 @@ class Worker(threading.Thread):
             fut.set_exception(e)
 
     def _check(self):
-        search = self._search
+        """Jeden obieg: sprawdzenie każdego aktywnego wyszukiwania po kolei."""
+        for number, entry in enumerate(self._searches, 1):
+            if not self._check_one(number, entry["search"]):
+                return  # bez sesji kolejne zapytania nie mają sensu
+
+    def _check_one(self, number: int, search: Search) -> bool:
+        """Sprawdzenie jednego wyszukiwania. False, gdy trzeba się zalogować; inny błąd
+        zostaje przy tym wyszukiwaniu i nie wstrzymuje pozostałych."""
+        label = f"{number}: {search.specialty.name}, {search.region.name}"
         try:
             data = self._get_json(slots_url(search, date.today()))
             slots = sorted(in_range(parse_slots(data), search), key=lambda s: s.when)
         except LoginRequired:
             self._enter_login_required()
-            return
+            return False
         except Exception as e:  # noqa: BLE001
-            bot.log(f"Błąd sprawdzania: {e}")
-            return
-        self._set(slots=slots, last_check=datetime.now())
-        bot.log(f"Sprawdzenie: terminy w zakresie: {len(slots)}.")
+            self._update_entry(number, error=str(e) or type(e).__name__)
+            bot.log(f"Błąd sprawdzania {label}: {e}")
+            return True
+        self._update_entry(number, slots=slots, last_check=datetime.now(), error=None)
+        bot.log(f"Sprawdzenie {label} – terminy w zakresie: {len(slots)}.")
         if self._on_check:
             try:
                 self._on_check(search, slots)
             except Exception as e:  # noqa: BLE001
                 bot.log(f"Błąd obsługi wyniku sprawdzenia: {e}")
+        return True
+
+    def _update_entry(self, number: int, **fields):
+        with self._lock:
+            self._searches[number - 1].update(fields)
 
     def _enter_login_required(self):
         if self._status == LOGIN_REQUIRED:
@@ -371,7 +383,7 @@ class Worker(threading.Thread):
             return True
         self._headers, self._token_ts = headers, time.time()
         self._login_failures = 0
-        if self._search is not None:
+        if self._searches:
             # Wznowienie, a nie nowy start: bez on_search_start, więc pamięć alarmu zostaje.
             self._next_check = time.monotonic()
             self._set(status=CHECKING)

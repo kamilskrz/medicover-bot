@@ -5,11 +5,11 @@ przez `worker.snapshot()`. Strona leży w static/ (czysty HTML, CSS i JS, bez CD
 
 Endpointy:
   GET  /                  - strona okna
-  GET  /api/state         - stan wątku roboczego (status, wyszukiwanie, terminy, log)
+  GET  /api/state         - stan wątku roboczego (status, wyszukiwania z terminami, log)
   GET  /api/options       - opcje filtrów; parametry region_id, specialty_id, clinic_id (powtarzany)
-  GET  /api/saved-search  - zapamiętane wyszukiwanie (last_search.json) do wstępnego wypełnienia
-  POST /api/start         - start wyszukiwania (JSON)
-  POST /api/stop          - stop wyszukiwania
+  GET  /api/saved-search  - zapamiętane wyszukiwania (last_search.json) do wstępnego wypełnienia
+  POST /api/start         - start sprawdzania listy wyszukiwań (JSON: {"searches": [...]})
+  POST /api/stop          - stop sprawdzania
   POST /api/login         - ręczne logowanie w widocznej przeglądarce (przy statusie login_required)
 
 Słownictwo: GLOSSARY.md.
@@ -27,14 +27,14 @@ from flask import Flask, jsonify, request
 
 import bot
 import last_search
-from search import FilterOptions, Option, Restored, Search, Slot
+from search import FilterOptions, Option, RestoredList, Search, Slot
 from worker import ApiError, LoginRequired
 
 HOST = "127.0.0.1"  # tylko lokalnie, nigdy 0.0.0.0
 OPTIONS_TIMEOUT = 60  # s; wątek roboczy może być w trakcie sprawdzenia albo logowania
 
-# Funkcja zwracająca przywrócone wyszukiwanie z last_search.json (albo None); zob. last_search.py.
-RestoreSaved = Callable[[], Optional[Restored]]
+# Funkcja zwracająca przywrócone wyszukiwania z last_search.json (albo None); zob. last_search.py.
+RestoreSaved = Callable[[], Optional[RestoredList]]
 
 
 class BadRequest(Exception):
@@ -80,27 +80,26 @@ def create_app(worker, restore_saved: RestoreSaved | None = None) -> Flask:
             restored = restore_saved() if restore_saved else None
         except Exception as e:  # noqa: BLE001
             bot.log(f"Nie udało się przywrócić ostatniego wyszukiwania: {e}")
-            restored = Restored(None, (f"Nie udało się przywrócić ostatniego wyszukiwania: {e}",))
-        if restored is None:
-            return jsonify({"search": None, "warnings": []})
+            restored = RestoredList(warnings=(f"Nie udało się przywrócić ostatniego wyszukiwania: {e}",))
+        restored = restored or RestoredList()
         return jsonify({
-            "search": restored.search.to_dict() if restored.search else None,
+            "searches": [s.to_dict() for s in restored.searches],
             "warnings": list(restored.warnings),
         })
 
     @app.post("/api/start")
     def start():
         try:
-            search = parse_search(request.get_json(silent=True))
+            searches = parse_searches(request.get_json(silent=True))
         except BadRequest as e:
             return _error(str(e), 400)
-        worker.start_search(search)
-        last_search.save(search)  # last_search.json; błąd zapisu tylko trafia do logu
-        return jsonify({"ok": True, "search": search.to_dict()})
+        worker.start_searches(searches)
+        last_search.save(searches)  # last_search.json; błąd zapisu tylko trafia do logu
+        return jsonify({"ok": True, "searches": [s.to_dict() for s in searches]})
 
     @app.post("/api/stop")
     def stop():
-        worker.stop_search()
+        worker.stop_searches()
         return jsonify({"ok": True})
 
     @app.post("/api/login")
@@ -138,15 +137,36 @@ def slot_json(slot: Slot) -> dict:
 
 def snapshot_json(snap: dict) -> dict:
     """`worker.snapshot()` -> JSON dla okna."""
-    search = snap.get("search")
-    last_check = snap.get("last_check")
     return {
         "status": snap["status"],
-        "search": search.to_dict() if search else None,
-        "slots": [slot_json(s) for s in snap.get("slots") or ()],
-        "last_check": last_check.isoformat() if last_check else None,
+        "searches": [entry_json(e) for e in snap.get("searches") or ()],
         "log": list(snap.get("log") or ()),
     }
+
+
+def entry_json(entry: dict) -> dict:
+    """Aktywne wyszukiwanie wraz z wynikiem ostatniego sprawdzenia."""
+    last_check = entry.get("last_check")
+    return {
+        "search": entry["search"].to_dict(),
+        "slots": [slot_json(s) for s in entry.get("slots") or ()],
+        "last_check": last_check.isoformat() if last_check else None,
+        "error": entry.get("error"),
+    }
+
+
+def parse_searches(data) -> tuple[Search, ...]:
+    """JSON ze strony -> lista wyszukiwań bez powtórek. Błąd w którymkolwiek odrzuca całość."""
+    raw = data.get("searches") if isinstance(data, dict) else None
+    if not isinstance(raw, list) or not raw:
+        raise BadRequest("Brak danych wyszukiwania.")
+    searches = []
+    for number, item in enumerate(raw, 1):
+        try:
+            searches.append(parse_search(item))
+        except BadRequest as e:
+            raise BadRequest(f"Wyszukiwanie {number}: {e}") from None
+    return tuple(dict.fromkeys(searches))
 
 
 def parse_search(data) -> Search:
