@@ -42,6 +42,8 @@ class FakeBrowser:
         self.headless = True
         self.reopens = []  # kolejne wartości headless z reopen()
         self.login_page = True  # czy widoczna karta jest na stronie logowania
+        self.seen = {}  # token z zapytań aplikacji podsłuchanych w kontekście
+        self.pumps = 0
 
     def _record(self, name):
         self.calls.append((name, threading.current_thread()))
@@ -75,6 +77,17 @@ class FakeBrowser:
     def on_login_page(self):
         self._record("on_login_page")
         return self.login_page
+
+    def pump(self, seconds):
+        self._record("pump")
+        self.pumps += 1
+        time.sleep(min(seconds, 0.01))
+
+    def seen_token(self):
+        return dict(self.seen)
+
+    def current_url(self):
+        return "https://login-online24.medicover.pl/"
 
     def nudge(self):
         self._record("nudge")
@@ -461,3 +474,27 @@ def test_reczne_logowanie_pominiete_gdy_sesja_dziala(make_worker):
     wait_for(lambda: any("pominięte" in line for line in w.snapshot()["log"]))
     assert browser.reopens == []
     assert w.snapshot()["status"] == "ready"
+
+
+def test_reczne_logowanie_rozpoznane_po_zapytaniu_aplikacji_z_tokenem(make_worker):
+    """Karta nadal wygląda na stronę logowania (np. nowa karta), ale aplikacja już pyta API z tokenem."""
+    w, browser = expire_session(make_worker)
+    w.manual_login()
+    wait_for(lambda: w.snapshot()["status"] == "manual_login")
+    browser.tokens = [{"authorization": "t2"}]
+    browser.default_response = (200, {"items": []})
+    browser.seen = {"authorization": "widoczna"}
+    wait_for(lambda: w.snapshot()["status"] == "checking")
+    assert browser.reopens == [False, True]
+    assert browser.pumps > 0  # czekanie oddaje sterowanie Playwrightowi
+
+
+def test_reczne_logowanie_uzywa_tokenu_z_okna_gdy_headless_go_nie_zlapie(make_worker):
+    w, browser = expire_session(make_worker)
+    w.manual_login()
+    wait_for(lambda: w.snapshot()["status"] == "manual_login")
+    browser.tokens = []
+    browser.default_response = (200, {"items": []})
+    browser.seen = {"authorization": "widoczna"}
+    wait_for(lambda: browser.urls and browser.urls[-1][1] == {"authorization": "widoczna"})
+    assert w.snapshot()["status"] == "checking"

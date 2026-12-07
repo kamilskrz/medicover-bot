@@ -29,6 +29,7 @@ LOG_LINES = 200
 MANUAL_LOGIN_TIMEOUT = 600  # s na ręczne zalogowanie w widocznej przeglądarce
 MANUAL_LOGIN_POLL = 0.5  # s; co tyle sprawdzamy kolejkę i adres strony podczas ręcznego logowania
 MANUAL_LOGIN_RETRY = 5  # s przerwy po nieudanym przechwyceniu tokenu poza stroną logowania
+MANUAL_LOGIN_REPORT = 60  # s; co tyle log z adresem karty podczas czekania na ręczne logowanie
 
 CONNECTING, READY, CHECKING, LOGIN_REQUIRED = "connecting", "ready", "checking", "login_required"
 MANUAL_LOGIN = "manual_login"
@@ -73,6 +74,7 @@ class PlaywrightBrowser:
         self._pw = None
         self._ctx = None
         self._page = None
+        self._seen: dict = {}  # nagłówki z tokenem z ostatniego zapytania aplikacji do API
 
     def open(self):
         from playwright.sync_api import sync_playwright
@@ -83,6 +85,13 @@ class PlaywrightBrowser:
     def _launch(self):
         self._ctx = bot.launch(self._pw, headless=self.headless)
         self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+        self._seen = {}
+        # Na całym kontekście, więc łapie zapytania z każdej karty (np. gdy logowanie otworzy nową).
+        self._ctx.on("request", self._on_request)
+
+    def _on_request(self, req):
+        if bot.is_token_request(req):
+            self._seen = bot.token_headers(req)
 
     def reopen(self, headless: bool):
         """Zamyka kontekst i otwiera nowy na tym samym profilu (widoczny albo headless)."""
@@ -98,11 +107,27 @@ class PlaywrightBrowser:
     def goto_app(self):
         self._page.goto(bot.APP_URL, wait_until="domcontentloaded")
 
+    def pump(self, seconds: float):
+        """Czeka wewnątrz Playwrighta. Synchroniczny Playwright obsługuje zdarzenia przeglądarki
+        (nawigacje, zapytania) tylko w trakcie swoich wywołań, więc bez tego `page.url`
+        i `seen_token()` stoją w miejscu. Rzuca, gdy użytkownik zamknął okno."""
+        if self._page.is_closed():
+            raise RuntimeError("Okno przeglądarki zostało zamknięte.")
+        self._page.wait_for_timeout(seconds * 1000)
+
+    def seen_token(self) -> dict:
+        """Nagłówki z tokenem podsłuchane w zapytaniach aplikacji od otwarcia kontekstu."""
+        return dict(self._seen)
+
     def on_login_page(self) -> bool:
         """Czy karta jest na stronie logowania. Rzuca, gdy użytkownik zamknął okno."""
         if self._page.is_closed():
             raise RuntimeError("Okno przeglądarki zostało zamknięte.")
         return bot.on_login_page(self._page.url)
+
+    def current_url(self) -> str:
+        """Adres karty bez parametrów (do logu diagnostycznego)."""
+        return self._page.url.split("?")[0].split("#")[0]
 
     def close(self):
         try:
@@ -364,19 +389,24 @@ class Worker(threading.Thread):
         bot.log("Ręczne logowanie: otwieram okno przeglądarki. Zaloguj się, wpisz kod z maila "
                 "i zaznacz „Dodaj do zaufanych urządzeń”.")
         logged_in = False
+        visible_headers: dict = {}
         try:
             self._browser.reopen(headless=False)
             self._browser.goto_app()
-            logged_in = self._wait_for_manual_login()
+            visible_headers = self._wait_for_manual_login()
+            logged_in = bool(visible_headers)
         except _Shutdown:
             return False  # run() zamknie przeglądarkę
         except Exception as e:  # noqa: BLE001
             bot.log(f"Ręczne logowanie przerwane: {e}")
         self._browser.reopen(headless=True)  # błąd tutaj kończy wątek (run() go zaloguje)
         headers = self._browser.capture_token() if logged_in else {}
+        if not headers and logged_in:
+            # Token z widocznego okna jest tak samo ważny; headless odświeży go przy TOKEN_REFRESH.
+            bot.log("Po ręcznym logowaniu nie udało się przechwycić tokenu w trybie headless - "
+                    "używam tokenu z widocznego okna.")
+            headers = visible_headers
         if not headers:
-            if logged_in:
-                bot.log("Po ręcznym logowaniu nie udało się przechwycić tokenu w trybie headless.")
             # Bez ponownego alarmu: użytkownik właśnie próbował się zalogować.
             self._set(status=LOGIN_REQUIRED)
             bot.log("Wymagane logowanie - sprawdzanie wstrzymane.")
@@ -393,26 +423,40 @@ class Worker(threading.Thread):
             bot.log("Zalogowano - bot gotowy.")
         return True
 
-    def _wait_for_manual_login(self) -> bool:
-        """True, gdy karta opuściła stronę logowania i udało się przechwycić token;
-        False po upływie limitu. Rzuca _Shutdown przy poleceniu shutdown."""
-        deadline = time.monotonic() + self._manual_login_timeout
+    def _wait_for_manual_login(self) -> dict:
+        """Nagłówki z tokenem, gdy użytkownik się zalogował; {} po upływie limitu.
+        Rzuca _Shutdown przy poleceniu shutdown.
+
+        Zalogowanie poznajemy przede wszystkim po zapytaniu aplikacji do API z tokenem
+        (z dowolnej karty). Zapasowo: karta poza stroną logowania i udany capture_token."""
+        start = time.monotonic()
+        deadline = start + self._manual_login_timeout
         next_try = 0.0
+        next_report = start + MANUAL_LOGIN_REPORT
         while time.monotonic() < deadline:
-            try:
-                kind, arg, fut = self._commands.get(timeout=MANUAL_LOGIN_POLL)
-            except queue.Empty:
-                pass
-            else:
+            self._browser.pump(MANUAL_LOGIN_POLL)  # tu Playwright obsługuje zdarzenia przeglądarki
+            while True:
+                try:
+                    kind, arg, fut = self._commands.get_nowait()
+                except queue.Empty:
+                    break
                 if not self._handle(kind, arg, fut):
                     raise _Shutdown()
-            if time.monotonic() < next_try or self._browser.on_login_page():
+            headers = self._browser.seen_token()
+            if headers:
+                return headers
+            now = time.monotonic()
+            if now >= next_report:
+                bot.log(f"Nadal czekam na zalogowanie (karta: {self._browser.current_url()}).")
+                next_report = now + MANUAL_LOGIN_REPORT
+            if now < next_try or self._browser.on_login_page():
                 continue
-            if self._browser.capture_token():
-                return True
+            headers = self._browser.capture_token()
+            if headers:
+                return headers
             next_try = time.monotonic() + MANUAL_LOGIN_RETRY
         bot.log(f"Nie zalogowano w ciągu {self._manual_login_timeout / 60:g} min - zamykam okno przeglądarki.")
-        return False
+        return {}
 
     # --- token i API ---
 

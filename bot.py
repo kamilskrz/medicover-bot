@@ -95,15 +95,23 @@ def on_login_page(url):
     return any(m and m in url.lower() for m in LOGIN_URL_MARKERS)
 
 
+def is_token_request(req):
+    """Czy to zapytanie aplikacji do API Medicover z tokenem."""
+    return "api-gateway-online24.medicover.pl" in req.url and "authorization" in req.headers
+
+
+def token_headers(req):
+    """Nagłówki potrzebne do własnych zapytań do API: token i x-*."""
+    return {k: v for k, v in req.headers.items() if k == "authorization" or k.startswith("x-")}
+
+
 def capture_headers(page):
     """Ładuje aplikację i podsłuchuje nagłówki (token) jej własnych zapytań do API."""
     got = {}
 
     def on_request(req):
-        if "api-gateway-online24.medicover.pl" in req.url and "authorization" in req.headers:
-            got.update(
-                {k: v for k, v in req.headers.items() if k == "authorization" or k.startswith("x-")}
-            )
+        if is_token_request(req):
+            got.update(token_headers(req))
 
     page.on("request", on_request)
     try:
